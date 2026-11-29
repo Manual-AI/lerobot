@@ -240,7 +240,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             to append to existing ones.
         """
         super().__init__()
-        self.online_action_resampling = online_action_resampling
+        self.online_action_resampling: ResolvedOnlineActionResamplingConfig | None = None
         self._action_resampler = None
         self.repo_id = repo_id
         if repo_type not in ("dataset", "bucket"):
@@ -359,7 +359,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         self.writer = None
         if online_action_resampling is not None:
-            resolved = resolve_online_action_resampling(
+            if self.revision is None:
+                raise ValueError("online action resampling requires an immutable source_revision SHA")
+            resolved_online = resolve_online_action_resampling(
                 OnlineActionResamplingConfig(online_action_resampling.stretch_factor),
                 self.meta,
                 source_revision=self.revision,
@@ -370,13 +372,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
             )
             if (
                 isinstance(online_action_resampling, ResolvedOnlineActionResamplingConfig)
-                and online_action_resampling.fingerprint() != resolved.fingerprint()
+                and online_action_resampling.fingerprint() != resolved_online.fingerprint()
             ):
                 raise ValueError(
                     "saved online action resampling differs from freshly resolved dataset provenance"
                 )
             self.meta.online_action_metadata = online_action_metadata
-            self._action_resampler = DatasetActionResampler(self, resolved)
+            self._action_resampler = DatasetActionResampler(self, resolved_online)
             self.online_action_resampling = self._action_resampler.config
             self.meta.online_action_resampling = self.online_action_resampling
             self.meta.online_action_resampling_identity = self.online_action_resampling.fingerprint()

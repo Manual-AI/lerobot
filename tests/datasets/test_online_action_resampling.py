@@ -7,6 +7,9 @@ import draccus
 import numpy as np
 import pytest
 import torch
+
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+
 from scipy.spatial.transform import Rotation
 
 from lerobot.configs.default import DatasetConfig

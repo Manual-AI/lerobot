@@ -253,6 +253,8 @@ def make_dataset(
 
         _online_action_statistics_identity(cast(GrootConfig, policy), dataset.meta)
         resolved = dataset.online_action_resampling
+        if resolved is None:
+            raise ValueError("online action resampling did not resolve against the dataset")
         saved = cfg.dataset.resolved_online_action_resampling
         if saved is not None and saved.fingerprint() != resolved.fingerprint():
             raise ValueError(

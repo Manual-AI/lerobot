@@ -9,6 +9,7 @@ by the stretch factor. This module is also the video-free offline/statistics API
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import NDArray
 
 from lerobot.configs.online_action_resampling import (
     OnlineActionResamplingConfig,
@@ -71,7 +72,7 @@ def _resolve_groups(
 
 
 def _rotation_matrices(values: np.ndarray) -> np.ndarray:
-    rows = values.reshape(-1, 2, 3).astype(np.float64)
+    rows: NDArray[np.float64] = values.reshape(-1, 2, 3).astype(np.float64)
     first = rows[:, 0]
     norm = np.linalg.norm(first, axis=-1, keepdims=True)
     if np.any(norm < 1e-8):
@@ -145,7 +146,7 @@ class EpisodeActionResampler:
             raise ValueError("chunk_size must be a positive integer")
         shape = (len(anchors), chunk_size)
         targets = np.empty((*shape, self.actions.shape[1]), dtype=self.actions.dtype)
-        is_pad = np.zeros(shape, dtype=bool)
+        is_pad: NDArray[np.bool_] = np.zeros(shape, dtype=bool)
         cfg = self.config
         for delay, ai, reservoir, rotations, rotvecs in self.groups:
             # Delay d/fs seconds remains fixed in robot/output time as s changes.
@@ -167,6 +168,7 @@ class EpisodeActionResampler:
                     upper[fractional]
                 ]
                 if rotations is not None:
+                    assert rotvecs is not None
                     idx = lower[fractional]
                     interpolated = rotations[idx] * Rotation.from_rotvec(rotvecs[idx] * alpha)
                     values[fractional, 3:] = interpolated.as_matrix()[:, :2].reshape(-1, 6)

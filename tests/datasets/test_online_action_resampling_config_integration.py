@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 import torch
 
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.online_action_resampling import OnlineActionResamplingConfig
 from lerobot.datasets.factory import make_dataset
