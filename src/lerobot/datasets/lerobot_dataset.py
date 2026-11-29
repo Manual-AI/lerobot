@@ -26,13 +26,19 @@ from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
+from lerobot.configs.online_action_resampling import (
+    OnlineActionResamplingConfig,
+    OnlineActionResamplingMetadata,
+    ResolvedOnlineActionResamplingConfig,
+    resolve_online_action_resampling,
+)
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
-from .online_action_resampling import DatasetActionResampler, OnlineActionResamplingConfig
+from .online_action_resampling import DatasetActionResampler
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
     dataset_location,
@@ -76,7 +82,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         repo_type: str = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
-        online_action_resampling: OnlineActionResamplingConfig | None = None,
+        online_action_resampling: OnlineActionResamplingConfig
+        | ResolvedOnlineActionResamplingConfig
+        | None = None,
+        online_action_metadata: OnlineActionResamplingMetadata | None = None,
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -350,7 +359,24 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         self.writer = None
         if online_action_resampling is not None:
-            self._action_resampler = DatasetActionResampler(self, online_action_resampling)
+            resolved = resolve_online_action_resampling(
+                OnlineActionResamplingConfig(online_action_resampling.stretch_factor),
+                self.meta,
+                source_revision=self.revision,
+                selected_episodes=self.episodes
+                if self.episodes is not None
+                else list(range(self.meta.total_episodes)),
+                metadata=online_action_metadata,
+            )
+            if (
+                isinstance(online_action_resampling, ResolvedOnlineActionResamplingConfig)
+                and online_action_resampling.fingerprint() != resolved.fingerprint()
+            ):
+                raise ValueError(
+                    "saved online action resampling differs from freshly resolved dataset provenance"
+                )
+            self.meta.online_action_metadata = online_action_metadata
+            self._action_resampler = DatasetActionResampler(self, resolved)
             self.online_action_resampling = self._action_resampler.config
             self.meta.online_action_resampling = self.online_action_resampling
             self.meta.online_action_resampling_identity = self.online_action_resampling.fingerprint()

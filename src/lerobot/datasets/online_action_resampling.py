@@ -6,20 +6,30 @@ are in source-frame units; group delay is fixed in *output* time, before divisio
 by the stretch factor. This module is also the video-free offline/statistics API.
 """
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from lerobot.configs.online_action_resampling import OnlineActionResamplingConfig
+from lerobot.configs.online_action_resampling import (
+    OnlineActionResamplingConfig,
+    ResolvedOnlineActionResamplingConfig,
+)
 from lerobot.utils.import_utils import _scipy_available, require_package
+
+__all__ = [
+    "OnlineActionResamplingConfig",
+    "ResolvedOnlineActionResamplingConfig",
+    "EpisodeActionResampler",
+    "DatasetActionResampler",
+    "build_absolute_action_targets",
+]
 
 if TYPE_CHECKING or _scipy_available:
     from scipy.spatial.transform import Rotation
 
 
 def _resolve_groups(
-    action_names: list[str], state_names: list[str], config: OnlineActionResamplingConfig
+    action_names: list[str], state_names: list[str], config: ResolvedOnlineActionResamplingConfig
 ) -> list[tuple[str, int, list[int], list[int], bool]]:
     if len(set(action_names)) != len(action_names) or len(set(state_names)) != len(state_names):
         raise ValueError("online action resampling requires unique action/state feature names")
@@ -84,7 +94,7 @@ class EpisodeActionResampler:
         actions: np.ndarray,
         action_names: list[str],
         state_names: list[str],
-        config: OnlineActionResamplingConfig,
+        config: ResolvedOnlineActionResamplingConfig,
     ):
         self.config = config.validate()
         self.states = np.asarray(states)
@@ -172,7 +182,7 @@ def build_absolute_action_targets(
     state_names: list[str],
     anchor_indices: list[int] | np.ndarray,
     chunk_size: int,
-    config: OnlineActionResamplingConfig,
+    config: ResolvedOnlineActionResamplingConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (B,T,D) absolute targets and (B,T) padding, without videos or torch."""
     return EpisodeActionResampler(states, actions, action_names, state_names, config).targets(
@@ -188,7 +198,7 @@ class DatasetActionResampler:
     safely to DataLoader workers. No action chunk cache changes the anchor sampler.
     """
 
-    def __init__(self, dataset, config: OnlineActionResamplingConfig):
+    def __init__(self, dataset, config: ResolvedOnlineActionResamplingConfig):
         config.validate()
         if dataset.meta.storage_format != "lerobot":
             raise ValueError("online action resampling currently requires the default parquet dataset")
@@ -220,14 +230,9 @@ class DatasetActionResampler:
         self.episode_indices = np.asarray(numeric["episode_index"]).reshape(-1)
         self.frame_indices = np.asarray(numeric["frame_index"]).reshape(-1)
         selected = sorted(int(v) for v in np.unique(self.episode_indices))
-        if config.selected_episodes is not None and not set(selected).issubset(config.selected_episodes):
-            raise ValueError("loaded episodes are outside the resolved online action resampling selection")
-        self.config = replace(
-            config,
-            selected_episodes=None
-            if config.selected_episodes is None and selected == list(range(dataset.meta.total_episodes))
-            else selected,
-        )
+        if selected != config.selected_episodes:
+            raise ValueError("loaded episodes differ from the resolved online action resampling selection")
+        self.config = config
         features = dataset.meta.features
         action_names = features["action"].get("names")
         state_names = features["observation.state"].get("names")

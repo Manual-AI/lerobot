@@ -10,10 +10,15 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from lerobot.configs.default import DatasetConfig
+from lerobot.configs.online_action_resampling import (
+    OnlineActionResamplingConfig,
+    OnlineActionResamplingMetadata,
+    ResolvedOnlineActionResamplingConfig,
+    resolve_online_action_resampling,
+)
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.online_action_resampling import (
     EpisodeActionResampler,
-    OnlineActionResamplingConfig,
     build_absolute_action_targets,
 )
 
@@ -27,7 +32,7 @@ STATE_NAMES = ["unused"] + NAMES  # Builder must resolve named channels, not ass
 
 
 def config(factor=1.0, **kwargs):
-    return OnlineActionResamplingConfig(
+    return ResolvedOnlineActionResamplingConfig(
         stretch_factor=factor,
         source_revision="a" * 40,
         group_delays={"right_ee_pose": 3, "right_thumb_joint.pos": 3, "right_middle_joint.pos": 2},
@@ -40,6 +45,9 @@ def config(factor=1.0, **kwargs):
             "idm_applied": False,
             "calibration_sha256": "b" * 64,
             "pre_delay_source_revision": "c" * 40,
+            "pre_delay_source_ref": "main",
+            "delay_stage_revision": "a" * 40,
+            "lineage": [{"revision": "a" * 40, "conversion_notes_sha256": "e" * 64, "parent_revision": None}],
             "delay_source_revision": "d" * 40,
         },
         **kwargs,
@@ -120,12 +128,16 @@ def test_invalid_factors(factor):
 
 def test_identity_and_typed_serialization():
     cfg = config(2.5)
-    dataset_config = DatasetConfig(repo_id="test/dataset", online_action_resampling=cfg)
+    dataset_config = DatasetConfig(
+        repo_id="test/dataset",
+        online_action_resampling=OnlineActionResamplingConfig(cfg.stretch_factor),
+        resolved_online_action_resampling=cfg,
+    )
     decoded = draccus.decode(DatasetConfig, draccus.encode(dataset_config))
-    assert decoded.online_action_resampling.fingerprint() == cfg.fingerprint()
+    assert decoded.online_action_resampling.stretch_factor == cfg.stretch_factor
+    assert decoded.resolved_online_action_resampling.fingerprint() == cfg.fingerprint()
     for change in (
         {"stretch_factor": 1.0},
-        {"source_revision": "f" * 40},
         {"selected_episodes": [2]},
         {"output_fps": 20.0},
         {"group_delays": {**cfg.group_delays, "right_ee_pose": 2}},
@@ -149,6 +161,16 @@ def dataset_root(tmp_path_factory):
             ds.add_frame({"observation.state": state, "action": action, "task": "test"})
         ds.save_episode()
     ds.finalize()
+    import json
+
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    resolved = config()
+    info["online_action_resampling"] = {
+        "group_delays": resolved.group_delays,
+        "source_contract": resolved.source_contract,
+    }
+    info_path.write_text(json.dumps(info))
     return root
 
 
@@ -159,7 +181,7 @@ def load(root, factor=None, episodes=None, horizon=30):
         revision="a" * 40,
         episodes=episodes,
         delta_timestamps={"action": [i / 30 for i in range(horizon)]},
-        online_action_resampling=None if factor is None else config(factor),
+        online_action_resampling=None if factor is None else OnlineActionResamplingConfig(factor),
         download_videos=False,
     )
 
@@ -237,7 +259,7 @@ def training_config(root, *, eval_split=0.0):
             repo_id="test/online",
             root=str(root),
             revision="a" * 40,
-            online_action_resampling=config(2.5),
+            online_action_resampling=OnlineActionResamplingConfig(2.5),
             eval_split=eval_split,
         ),
         trainable_config=policy,
@@ -253,13 +275,13 @@ def test_factory_and_split_keep_resolved_episode_population(dataset_root):
 
     cfg = training_config(dataset_root)
     full = make_dataset(cfg)
-    assert full.online_action_resampling.selected_episodes is None
-    assert cfg.dataset.online_action_resampling.selected_episodes is None
+    assert full.online_action_resampling.selected_episodes == [0, 1, 2]
+    assert cfg.dataset.resolved_online_action_resampling.selected_episodes == [0, 1, 2]
     cfg = training_config(dataset_root, eval_split=0.3)
     train, evaluation = make_train_eval_datasets(cfg)
     assert train.online_action_resampling.selected_episodes == [0, 1]
     assert evaluation.online_action_resampling.selected_episodes == [2]
-    assert cfg.dataset.online_action_resampling.selected_episodes is None
+    assert cfg.dataset.resolved_online_action_resampling.selected_episodes == [0, 1, 2]
     # A saved config must reconstruct the full population before making the same split.
     cfg.dataset = draccus.decode(DatasetConfig, draccus.encode(cfg.dataset))
     reloaded_train, reloaded_eval = make_train_eval_datasets(cfg)
@@ -408,11 +430,11 @@ def test_native_cli_parses_typed_online_dataset_config():
         DatasetConfig,
         args=[
             "--repo_id=test/online",
-            "--online_action_resampling=" + json.dumps(asdict(config(2.5))),
+            "--online_action_resampling=" + json.dumps(asdict(OnlineActionResamplingConfig(2.5))),
         ],
     )
     assert isinstance(parsed.online_action_resampling, OnlineActionResamplingConfig)
-    assert parsed.online_action_resampling.fingerprint() == config(2.5).fingerprint()
+    assert parsed.online_action_resampling == OnlineActionResamplingConfig(2.5)
 
 
 def test_selected_episode_statistics_match_absolute_finger_population(dataset_root, tmp_path):
@@ -652,7 +674,6 @@ def test_online_serialized_statistics_identity_guards_resume_and_allows_inferenc
     for change in (
         {"stretch_factor": 1.0},
         {"selected_episodes": [2]},
-        {"source_revision": "f" * 40},
         {"output_fps": 20.0},
         {"group_delays": {**config().group_delays, "right_ee_pose": 2}},
     ):
@@ -737,3 +758,113 @@ def test_disabled_serialized_resume_preserves_explicit_metadata_training_mode(da
     # Raw checkpoints keep their existing runtime metadata fallback.
     raw_pre, _ = make_groot_pre_post_processors_from_pretrained(policy, str(source))
     assert next(s for s in raw_pre.steps if isinstance(s, GrootN17PackInputsStep)).training is True
+
+
+@pytest.mark.parametrize(
+    "removed",
+    ["source_fps", "output_fps", "group_delays", "source_contract", "source_revision", "selected_episodes"],
+)
+def test_requested_config_rejects_removed_override_fields(removed):
+    with pytest.raises(draccus.utils.DecodingError):
+        draccus.decode(OnlineActionResamplingConfig, {"stretch_factor": 2.5, removed: 1})
+
+
+def test_resolver_requires_audit_and_derives_fixed_dataset_cadence():
+    meta = SimpleNamespace(info={}, fps=24, total_episodes=3)
+    requested = OnlineActionResamplingConfig(2.5)
+    with pytest.raises(ValueError, match="audited dataset provenance"):
+        resolve_online_action_resampling(requested, meta, source_revision="a" * 40, selected_episodes=None)
+    metadata = OnlineActionResamplingMetadata(config().group_delays, config().source_contract)
+    resolved = resolve_online_action_resampling(
+        requested, meta, source_revision="a" * 40, selected_episodes=[2, 0], metadata=metadata
+    )
+    assert resolved.source_fps == resolved.output_fps == 24
+    assert resolved.selected_episodes == [0, 2]
+    assert resolved.group_delays == metadata.group_delays
+    metadata.group_delays["right_ee_pose"] = None
+    with pytest.raises(ValueError, match="non-negative integer"):
+        resolve_online_action_resampling(
+            requested, meta, source_revision="a" * 40, selected_episodes=None, metadata=metadata
+        )
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["fps", "delay", "calibration", "lineage", "episodes", "source_revision", "saved_output_fps", "disabled"],
+)
+def test_saved_dataset_config_recomputes_and_rejects_drift(dataset_root, tmp_path, drift):
+    import json
+    import shutil
+
+    from lerobot.datasets.factory import make_dataset
+
+    root = tmp_path / "dataset"
+    shutil.copytree(dataset_root, root)
+    cfg = training_config(root)
+    make_dataset(cfg)
+    encoded = draccus.encode(cfg.dataset)
+    assert encoded["online_action_resampling"] == {"stretch_factor": 2.5}
+    assert encoded["resolved_online_action_resampling"]["selected_episodes"] == [0, 1, 2]
+    saved = tmp_path / "dataset_config.json"
+    saved.write_text(json.dumps(encoded))
+    cfg.dataset = draccus.decode(DatasetConfig, json.loads(saved.read_text()))
+    cfg.resume = True
+    make_dataset(cfg)  # persisted replay reconstructs the actual dataset successfully
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    if drift == "fps":
+        info["fps"] = 24
+    elif drift == "delay":
+        info["online_action_resampling"]["group_delays"]["right_ee_pose"] = 2
+    elif drift == "calibration":
+        info["online_action_resampling"]["source_contract"]["calibration_sha256"] = "e" * 64
+    elif drift == "lineage":
+        info["online_action_resampling"]["source_contract"]["delay_source_revision"] = "e" * 40
+    elif drift == "episodes":
+        cfg.dataset.episodes = [2]
+    elif drift == "source_revision":
+        cfg.dataset.revision = "e" * 40
+    elif drift == "saved_output_fps":
+        cfg.dataset.resolved_online_action_resampling.output_fps = 24
+    else:
+        cfg.dataset.online_action_resampling = None
+    info_path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="online action resampling|source_contract"):
+        make_dataset(cfg)
+
+
+@pytest.mark.parametrize(
+    "lineage",
+    [
+        [],
+        [{"revision": "main", "conversion_notes_sha256": "e" * 64, "parent_revision": None}],
+        [{"revision": "a" * 40, "conversion_notes_sha256": "bad", "parent_revision": None}],
+        [{"revision": "a" * 40, "conversion_notes_sha256": "e" * 64, "parent_revision": "b" * 40}],
+        [{"revision": "b" * 40, "conversion_notes_sha256": "e" * 64, "parent_revision": None}],
+    ],
+)
+def test_lineage_must_be_immutable_contiguous_and_bound_to_source(lineage):
+    cfg = config()
+    cfg.source_contract["lineage"] = lineage
+    with pytest.raises(ValueError, match="lineage"):
+        cfg.validate()
+
+
+def test_historical_measurement_ref_is_preserved_without_inventing_sha():
+    cfg = config()
+    del cfg.source_contract["pre_delay_source_revision"]
+    del cfg.source_contract["delay_source_revision"]
+    cfg.source_contract["delay_source_ref"] = "historical-branch"
+    cfg.validate()
+    assert cfg.identity()["source_contract"]["pre_delay_source_ref"] == "main"
+    assert "pre_delay_source_revision" not in cfg.identity()["source_contract"]
+
+
+def test_disabled_metadata_serialization_omits_unset_audit_envelope(dataset_root):
+    import json
+
+    from lerobot.datasets.utils import DatasetInfo
+
+    info = json.loads((dataset_root / "meta" / "info.json").read_text())
+    del info["online_action_resampling"]
+    assert "online_action_resampling" not in DatasetInfo.from_dict(info).to_dict()

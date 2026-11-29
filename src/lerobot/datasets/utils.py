@@ -222,6 +222,8 @@ class DatasetInfo:
     # OpenAI-style tool schemas declared by the dataset. ``None`` means the
     # dataset doesn't declare any — readers fall back to ``DEFAULT_TOOLS``.
     tools: list[dict] | None = None
+    # Audited numeric target provenance. Interpreted only by the opt-in resolver.
+    online_action_resampling: dict | None = None
 
     def __post_init__(self) -> None:
         # Coerce feature shapes from list to tuple — JSON deserialisation
@@ -243,7 +245,7 @@ class DatasetInfo:
         """Return a JSON-serialisable dict.
 
         Converts tuple shapes back to lists so ``json.dump`` can handle them.
-        Drops ``tools`` and ``storage_format`` when unset so existing datasets
+        Drops optional metadata fields when unset so existing datasets
         keep a clean ``info.json``.
         """
         d = dataclasses.asdict(self)
@@ -254,6 +256,8 @@ class DatasetInfo:
             d.pop("tools", None)
         if d.get("storage_format") is None:
             d.pop("storage_format", None)
+        if d.get("online_action_resampling") is None:
+            d.pop("online_action_resampling", None)
         return d
 
     @classmethod

@@ -959,6 +959,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
         download_videos=False,
         return_uint8=True,
         online_action_resampling=getattr(dataset_meta, "online_action_resampling", None),
+        online_action_metadata=getattr(dataset_meta, "online_action_metadata", None),
         episodes=getattr(getattr(dataset_meta, "online_action_resampling", None), "selected_episodes", None),
     )
     action_names = _resolve_action_feature_names_from_dataset_meta(dataset_meta)

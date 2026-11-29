@@ -23,6 +23,7 @@ import torch
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.configs.default import ResolvedSplit
+from lerobot.configs.online_action_resampling import OnlineActionResamplingMetadata
 from lerobot.configs.rewards import RewardModelConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.transforms import ImageTransforms
@@ -107,7 +108,11 @@ def resolve_delta_timestamps(
     return delta_timestamps
 
 
-def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotDataset:
+def make_dataset(
+    cfg: TrainPipelineConfig,
+    *,
+    online_action_metadata: OnlineActionResamplingMetadata | None = None,
+) -> LeRobotDataset | StreamingLeRobotDataset:
     """Handles the logic of setting up delta timestamps and image transforms before creating a dataset.
 
     Args:
@@ -160,13 +165,6 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
             revision=cfg.dataset.revision,
             repo_type=repo_type,
         )
-        if online is not None:
-            from lerobot.policies.groot.configuration_groot import GrootConfig
-            from lerobot.policies.groot.processor_groot import _online_action_statistics_identity
-
-            # Validate the same geometry used to identify saved processor statistics.
-            ds_meta.online_action_resampling = online
-            _online_action_statistics_identity(cast(GrootConfig, policy), ds_meta)
         delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
         episodes = resolve_episode_indices(
             cfg.dataset.episodes, ds_meta.total_episodes, cfg.dataset.exclude_episodes
@@ -198,6 +196,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 repo_type=repo_type,
                 video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
                 online_action_resampling=online,
+                online_action_metadata=online_action_metadata,
             )
         else:
             dataset = StreamingLeRobotDataset(
@@ -249,7 +248,19 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     if online is not None:
-        cfg.dataset.online_action_resampling = dataset.online_action_resampling
+        from lerobot.policies.groot.configuration_groot import GrootConfig
+        from lerobot.policies.groot.processor_groot import _online_action_statistics_identity
+
+        _online_action_statistics_identity(cast(GrootConfig, policy), dataset.meta)
+        resolved = dataset.online_action_resampling
+        saved = cfg.dataset.resolved_online_action_resampling
+        if saved is not None and saved.fingerprint() != resolved.fingerprint():
+            raise ValueError(
+                "saved online action resampling differs from freshly resolved dataset provenance"
+            )
+        cfg.dataset.resolved_online_action_resampling = resolved
+    elif cfg.dataset.resolved_online_action_resampling is not None:
+        raise ValueError("saved online action resampling requires the same requested online mode")
     return dataset
 
 
@@ -277,6 +288,8 @@ def split_episodes_per_task(
 
 def make_train_eval_datasets(
     cfg: TrainPipelineConfig,
+    *,
+    online_action_metadata: OnlineActionResamplingMetadata | None = None,
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
@@ -285,7 +298,7 @@ def make_train_eval_datasets(
     episode stay entirely in train. If eval_split == 0.0, or no task can spare an episode, returns
     (full_dataset, None). The resulting split is recorded in `cfg.dataset.resolved_split`.
     """
-    full_dataset = make_dataset(cfg)
+    full_dataset = make_dataset(cfg, online_action_metadata=online_action_metadata)
 
     # DatasetConfig.__post_init__ resolves an unset eval_split to a float; None only exists in the type.
     eval_split = cfg.dataset.eval_split
@@ -368,6 +381,7 @@ def make_train_eval_datasets(
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         online_action_resampling=cfg.dataset.online_action_resampling,
+        online_action_metadata=online_action_metadata,
     )
 
     eval_dataset = LeRobotDataset(
@@ -384,6 +398,7 @@ def make_train_eval_datasets(
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         online_action_resampling=cfg.dataset.online_action_resampling,
+        online_action_metadata=online_action_metadata,
     )
 
     if cfg.dataset.use_imagenet_stats:
