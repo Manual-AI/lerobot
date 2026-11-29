@@ -23,6 +23,7 @@ import torch
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.configs.default import ResolvedSplit
+from lerobot.configs.online_action_resampling import OnlineActionResamplingMetadata
 from lerobot.configs.rewards import RewardModelConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.transforms import ImageTransforms
@@ -107,7 +108,11 @@ def resolve_delta_timestamps(
     return delta_timestamps
 
 
-def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotDataset:
+def make_dataset(
+    cfg: TrainPipelineConfig,
+    *,
+    online_action_metadata: OnlineActionResamplingMetadata | None = None,
+) -> LeRobotDataset | StreamingLeRobotDataset:
     """Handles the logic of setting up delta timestamps and image transforms before creating a dataset.
 
     Args:
@@ -119,6 +124,24 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
     Returns:
         LeRobotDataset | StreamingLeRobotDataset: a StreamingLeRobotDataset when `cfg.dataset.streaming` is set.
     """
+    online = cfg.dataset.online_action_resampling
+    if online is not None:
+        policy = cfg.trainable_config
+        if getattr(policy, "type", None) != "groot" or getattr(policy, "n_obs_steps", None) != 1:
+            raise ValueError("online action resampling supports only single-observation GR00T")
+        if getattr(policy, "action_delta_offset", 0) != 0 or not getattr(
+            policy, "use_relative_actions", False
+        ):
+            raise ValueError(
+                "online action resampling requires relative GR00T actions with action_delta_offset=0"
+            )
+        if not getattr(policy, "relative_eef_groups", None) or not getattr(
+            policy, "relative_exclude_joints", None
+        ):
+            raise ValueError("online action resampling requires EEF-relative poses and absolute fingers")
+        if cfg.dataset.streaming or cfg.rename_map:
+            raise ValueError("online action resampling does not support streaming or feature renaming")
+
     # On the "gpu" backend the workers only decode; lerobot-train augments each batch on the policy device.
     image_transforms_cfg = cfg.dataset.image_transforms
     image_transforms = (
@@ -172,6 +195,8 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 tolerance_s=cfg.tolerance_s,
                 repo_type=repo_type,
                 video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
+                online_action_resampling=online,
+                online_action_metadata=online_action_metadata,
             )
         else:
             dataset = StreamingLeRobotDataset(
@@ -222,6 +247,22 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
             for stats_type, stats in IMAGENET_STATS.items():
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
+    if online is not None:
+        from lerobot.policies.groot.configuration_groot import GrootConfig
+        from lerobot.policies.groot.processor_groot import _online_action_statistics_identity
+
+        _online_action_statistics_identity(cast(GrootConfig, policy), dataset.meta)
+        resolved = dataset.online_action_resampling
+        if resolved is None:
+            raise ValueError("online action resampling did not resolve against the dataset")
+        saved = cfg.dataset.resolved_online_action_resampling
+        if saved is not None and saved.fingerprint() != resolved.fingerprint():
+            raise ValueError(
+                "saved online action resampling differs from freshly resolved dataset provenance"
+            )
+        cfg.dataset.resolved_online_action_resampling = resolved
+    elif cfg.dataset.resolved_online_action_resampling is not None:
+        raise ValueError("saved online action resampling requires the same requested online mode")
     return dataset
 
 
@@ -249,6 +290,8 @@ def split_episodes_per_task(
 
 def make_train_eval_datasets(
     cfg: TrainPipelineConfig,
+    *,
+    online_action_metadata: OnlineActionResamplingMetadata | None = None,
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
@@ -257,7 +300,7 @@ def make_train_eval_datasets(
     episode stay entirely in train. If eval_split == 0.0, or no task can spare an episode, returns
     (full_dataset, None). The resulting split is recorded in `cfg.dataset.resolved_split`.
     """
-    full_dataset = make_dataset(cfg)
+    full_dataset = make_dataset(cfg, online_action_metadata=online_action_metadata)
 
     # DatasetConfig.__post_init__ resolves an unset eval_split to a float; None only exists in the type.
     eval_split = cfg.dataset.eval_split
@@ -339,6 +382,8 @@ def make_train_eval_datasets(
         tolerance_s=cfg.tolerance_s,
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
+        online_action_resampling=cfg.dataset.online_action_resampling,
+        online_action_metadata=online_action_metadata,
     )
 
     eval_dataset = LeRobotDataset(
@@ -354,6 +399,8 @@ def make_train_eval_datasets(
         tolerance_s=cfg.tolerance_s,
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
+        online_action_resampling=cfg.dataset.online_action_resampling,
+        online_action_metadata=online_action_metadata,
     )
 
     if cfg.dataset.use_imagenet_stats:
@@ -365,4 +412,6 @@ def make_train_eval_datasets(
                 for stats_type, stats in IMAGENET_STATS.items():
                     ds.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
+    # Each dataset's metadata carries its resolved subset for statistics. The saved
+    # config must retain the overall selection so the same split can be reloaded.
     return train_dataset, eval_dataset
