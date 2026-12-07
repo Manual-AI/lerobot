@@ -362,7 +362,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             if self.revision is None:
                 raise ValueError("online action resampling requires an immutable source_revision SHA")
             resolved_online = resolve_online_action_resampling(
-                OnlineActionResamplingConfig(online_action_resampling.stretch_factor),
+                OnlineActionResamplingConfig(
+                    stretch_factor=online_action_resampling.stretch_factor,
+                    use_subtask_timing=online_action_resampling.use_subtask_timing,
+                ),
                 self.meta,
                 source_revision=self.revision,
                 selected_episodes=self.episodes

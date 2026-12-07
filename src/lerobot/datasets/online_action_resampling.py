@@ -1,11 +1,13 @@
-"""Fixed-factor action targets without changing recorded observations or anchor sampling.
+"""Time-stretched action targets with recorded observations and anchor sampling.
 
 The supported reservoir is a pre-delay state trace plus retained compensated action
 samples at its tail. Every episode's overlap is checked exactly before use. Queries
-are in source-frame units; group delay is fixed in *output* time, before division
-by the stretch factor. This module is also the video-free offline/statistics API.
+are obtained by adding group delay in output time, then mapping to source frames
+using the scalar factor or the cumulative subtask schedule. This module is also
+the video-free offline/statistics API.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -27,6 +29,8 @@ __all__ = [
 
 if TYPE_CHECKING or _scipy_available:
     from scipy.spatial.transform import Rotation
+
+_SubtaskSchedule = tuple[Sequence[int], Sequence[float]]
 
 
 def _resolve_groups(
@@ -86,6 +90,83 @@ def _rotation_matrices(values: np.ndarray) -> np.ndarray:
     return np.stack((first, second, np.cross(first, second)), axis=1)
 
 
+class _SubtaskTimeWarp:
+    """Continuous piecewise-linear map in source-frame-equivalent output units."""
+
+    def __init__(self, source_starts: np.ndarray, factors: np.ndarray, last_source: int):
+        self.source_starts = source_starts
+        self.factors = factors
+        # Each factor scales the interval from its start to the following start.
+        # The last factor also covers the retained delay tail for each group.
+        with np.errstate(over="ignore"):
+            durations = np.diff(source_starts) * factors[:-1]
+            self.output_starts = np.concatenate(([0.0], np.cumsum(durations)))
+            self.time_to_last_start = np.concatenate((np.cumsum(durations[::-1])[::-1], [0.0]))
+            last_output = self.output_time(last_source)
+            endpoint_spacing = np.spacing(np.append(self.output_starts[1:], last_output))
+        active = np.diff(source_starts, append=last_source) > 0
+        if (
+            not np.isfinite(last_output)
+            or not np.all(self.output_starts[1:] > self.output_starts[:-1])
+            or np.any(factors[active] < endpoint_spacing[active])
+        ):
+            raise ValueError("subtask timing schedule requires distinct, finite float64 output times")
+
+    def output_time(self, source_frame: int | np.ndarray) -> np.float64 | np.ndarray:
+        interval = np.searchsorted(self.source_starts, source_frame, side="right") - 1
+        return (
+            self.output_starts[interval]
+            + (source_frame - self.source_starts[interval]) * self.factors[interval]
+        )
+
+    def _elapsed(
+        self,
+        anchors: np.ndarray,
+        anchor_interval: np.ndarray,
+        endpoints: int | np.ndarray,
+        endpoint_interval: int | np.ndarray,
+    ) -> np.ndarray:
+        next_interval = np.minimum(anchor_interval + 1, endpoint_interval)
+        # Take the difference between the smaller cumulative times to retain
+        # precision when there are many warped frames outside the requested span.
+        prefix = self.output_starts[endpoint_interval]
+        suffix = self.time_to_last_start[next_interval]
+        between = np.where(
+            prefix < suffix,
+            prefix - self.output_starts[next_interval],
+            suffix - self.time_to_last_start[endpoint_interval],
+        )
+        return np.where(
+            anchor_interval == endpoint_interval,
+            (endpoints - anchors) * self.factors[anchor_interval],
+            (self.source_starts[next_interval] - anchors) * self.factors[anchor_interval]
+            + between
+            + (endpoints - self.source_starts[endpoint_interval]) * self.factors[endpoint_interval],
+        )
+
+    def source_queries(
+        self, anchors: np.ndarray, offsets: np.ndarray, last_source: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        anchor_interval = np.searchsorted(self.source_starts, anchors, side="right") - 1
+        # Compare the requested offset with the span from the anchor. Adding
+        # absolute output times can round an exact terminal query past support.
+        remaining = self._elapsed(anchors, anchor_interval, last_source, len(self.source_starts) - 1)
+        is_pad = offsets > remaining
+        valid_offsets = np.minimum(offsets, remaining)
+        bounded = np.minimum(self.output_time(anchors) + valid_offsets, self.output_time(last_source))
+        interval = np.searchsorted(self.output_starts, bounded, side="right") - 1
+        query = (
+            self.source_starts[interval] + (bounded - self.output_starts[interval]) / self.factors[interval]
+        )
+        # Preserve recorded samples, including their rotation encoding, when a
+        # query exactly equals their mapped span from the anchor.
+        nearest = np.clip(np.rint(query), anchors, last_source)
+        nearest_interval = np.searchsorted(self.source_starts, nearest, side="right") - 1
+        exact = self._elapsed(anchors, anchor_interval, nearest, nearest_interval) == valid_offsets
+        query = np.where(exact, nearest, query)
+        return np.where(offsets >= remaining, last_source, query), is_pad
+
+
 class EpisodeActionResampler:
     """Validated numeric episode, reusable across arbitrary anchors and horizons."""
 
@@ -96,6 +177,8 @@ class EpisodeActionResampler:
         action_names: list[str],
         state_names: list[str],
         config: ResolvedOnlineActionResamplingConfig,
+        *,
+        subtask_schedule: _SubtaskSchedule | None = None,
     ):
         self.config = config.validate()
         self.states = np.asarray(states)
@@ -110,6 +193,30 @@ class EpisodeActionResampler:
         if self.states.shape[1] != len(state_names) or self.actions.shape[1] != len(action_names):
             raise ValueError("state/action names must match their feature dimensions")
         groups = _resolve_groups(action_names, state_names, config)
+        if config.use_subtask_timing != (subtask_schedule is not None):
+            raise ValueError("subtask timing mode and the numeric episode's subtask schedule must agree")
+        self._stretch_factor = config.stretch_factor
+        self._time_warp: _SubtaskTimeWarp | None = None
+        if subtask_schedule is not None:
+            starts = np.asarray(subtask_schedule[0])
+            factors = np.asarray(subtask_schedule[1], dtype=np.float64)
+            if (
+                starts.ndim != 1
+                or not len(starts)
+                or not np.issubdtype(starts.dtype, np.integer)
+                or starts[0] != 0
+                or np.any(starts[1:] <= starts[:-1])
+                or starts[-1] >= len(self.actions)
+                or factors.shape != starts.shape
+                or not np.isfinite(factors).all()
+                or np.any(factors <= 0)
+            ):
+                raise ValueError("invalid subtask timing schedule for numeric episode")
+            if np.all(factors == factors[0]):
+                self._stretch_factor = float(factors[0])
+            else:
+                last_source = len(self.actions) - 1 + max(config.group_delays.values())
+                self._time_warp = _SubtaskTimeWarp(starts, factors, last_source)
         state_channels = [state_names.index(name) for name in action_names]
         if not np.isfinite(self.states[:, state_channels]).all() or not np.isfinite(self.actions).all():
             raise ValueError("state/action reservoir contains non-finite values")
@@ -148,15 +255,20 @@ class EpisodeActionResampler:
         targets = np.empty((*shape, self.actions.shape[1]), dtype=self.actions.dtype)
         is_pad: NDArray[np.bool_] = np.zeros(shape, dtype=bool)
         cfg = self.config
+        warp = self._time_warp
+        steps = np.arange(chunk_size, dtype=np.float64 if warp is not None else None)
+        offsets = steps[None, :] * cfg.source_fps / cfg.output_fps
         for delay, ai, reservoir, rotations, rotvecs in self.groups:
             # Delay d/fs seconds remains fixed in robot/output time as s changes.
-            query = (
-                anchors[:, None]
-                + (np.arange(chunk_size)[None, :] * cfg.source_fps / cfg.output_fps + delay)
-                / cfg.stretch_factor
-            )
-            is_pad |= (query < 0) | (query > len(reservoir) - 1)
-            query = np.clip(query, 0, len(reservoir) - 1)
+            last_source = len(reservoir) - 1
+            if warp is None:
+                assert self._stretch_factor is not None
+                query = anchors[:, None] + (offsets + delay) / self._stretch_factor
+                is_pad |= (query < 0) | (query > last_source)
+            else:
+                query, group_pad = warp.source_queries(anchors[:, None], offsets + delay, last_source)
+                is_pad |= group_pad
+            query = np.clip(query, 0, last_source)
             lower = np.floor(query).astype(np.int64)
             upper = np.ceil(query).astype(np.int64)
             fraction = query - lower
@@ -185,11 +297,17 @@ def build_absolute_action_targets(
     anchor_indices: list[int] | np.ndarray,
     chunk_size: int,
     config: ResolvedOnlineActionResamplingConfig,
+    *,
+    subtask_schedule: _SubtaskSchedule | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (B,T,D) absolute targets and (B,T) padding, without videos or torch."""
-    return EpisodeActionResampler(states, actions, action_names, state_names, config).targets(
-        anchor_indices, chunk_size
-    )
+    """Return (B,T,D) absolute targets and (B,T) padding, without videos or torch.
+
+    Annotation timing takes the episode's interval starts and stretch factors as
+    `subtask_schedule`, as returned by `SubtaskTiming.schedule`.
+    """
+    return EpisodeActionResampler(
+        states, actions, action_names, state_names, config, subtask_schedule=subtask_schedule
+    ).targets(anchor_indices, chunk_size)
 
 
 class DatasetActionResampler:
@@ -234,6 +352,15 @@ class DatasetActionResampler:
         selected = sorted(int(v) for v in np.unique(self.episode_indices))
         if selected != config.selected_episodes:
             raise ValueError("loaded episodes differ from the resolved online action resampling selection")
+        timing = None
+        if config.use_subtask_timing:
+            from .subtask_timing import load_subtask_timing
+
+            timing = load_subtask_timing(dataset.meta.root, selected)
+            if timing.fingerprint() != config.subtask_timing_sha256:
+                raise ValueError(
+                    "subtask timing fingerprint differs from the resolved online action resampling"
+                )
         self.config = config
         features = dataset.meta.features
         action_names = features["action"].get("names")
@@ -247,7 +374,12 @@ class DatasetActionResampler:
                 raise ValueError(f"episode {episode} must contain every contiguous source frame")
             try:
                 self.episodes[episode] = EpisodeActionResampler(
-                    states[rows], actions[rows], action_names, state_names, self.config
+                    states[rows],
+                    actions[rows],
+                    action_names,
+                    state_names,
+                    self.config,
+                    subtask_schedule=timing.schedule(episode, len(rows)) if timing is not None else None,
                 )
             except ValueError as exc:
                 raise ValueError(f"online action resampling episode {episode}: {exc}") from exc

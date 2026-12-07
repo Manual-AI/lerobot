@@ -1,6 +1,7 @@
 """Observable geometry, boundary, dataset and statistics agreement for online targets."""
 
 from dataclasses import replace
+from shutil import copytree
 from types import SimpleNamespace
 
 import draccus
@@ -14,6 +15,7 @@ from scipy.spatial.transform import Rotation
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.online_action_resampling import (
+    SUBTASK_ALGORITHM_VERSION,
     OnlineActionResamplingConfig,
     OnlineActionResamplingMetadata,
     ResolvedOnlineActionResamplingConfig,
@@ -24,6 +26,7 @@ from lerobot.datasets.online_action_resampling import (
     EpisodeActionResampler,
     build_absolute_action_targets,
 )
+from lerobot.datasets.subtask_timing import SubtaskCatalogEntry, SubtaskInterval, write_subtask_timing
 
 pytestmark = pytest.mark.dataset
 NAMES = (
@@ -53,6 +56,19 @@ def config(factor=1.0, **kwargs):
             "lineage": [{"revision": "a" * 40, "conversion_notes_sha256": "e" * 64, "parent_revision": None}],
             "delay_source_revision": "d" * 40,
         },
+        **kwargs,
+    )
+
+
+def subtask_config(**kwargs):
+    return replace(
+        config(
+            None,
+            use_subtask_timing=True,
+            subtask_timing_sha256="f" * 64,
+            selected_episodes=[0],
+            algorithm_version=SUBTASK_ALGORITHM_VERSION,
+        ),
         **kwargs,
     )
 
@@ -107,6 +123,111 @@ def test_distinct_rates_and_unequal_group_support():
     queries = 7 + (np.arange(8) * 1.5 + 2) / 2.5
     np.testing.assert_array_equal(pad[0], queries > 9)
     np.testing.assert_allclose(out[0, :, -1], np.minimum(queries, 9) * 5, atol=1e-5)
+
+
+def test_subtask_warp_crosses_repeated_subtasks_and_group_specific_delay_tails():
+    states, actions = recording(10)
+    # The two intervals with factor 0.5 represent repeated occurrences. Their
+    # starts map to 10 and 10.5 in output time, followed by 11.5 at source frame 8.
+    schedule = ([0, 5, 6, 8], [2.0, 0.5, 0.5, 2.0])
+    out, pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, [4], 13, subtask_config(output_fps=40), subtask_schedule=schedule
+    )
+    # Frame 4 maps to output time 8. Pose and middle-finger queries start at
+    # output times 11 and 10 respectively, then advance by 0.75 per target.
+    pose = [7, 8.125, 8.5, 8.875, 9.25, 9.625, 10, 10.375, 10.75, 11.125, 11.5, 11.875, 12]
+    middle = [5, 6.5, 8, 8.375, 8.75, 9.125, 9.5, 9.875, 10.25, 10.625, 11, 11, 11]
+    np.testing.assert_array_equal(out[0, :, 0], pose)
+    np.testing.assert_array_equal(out[0, :, -2], np.asarray(pose) * 4)
+    np.testing.assert_array_equal(out[0, :, -1], np.asarray(middle) * 5)
+    np.testing.assert_array_equal(pad[0], [False] * 11 + [True, True])
+    np.testing.assert_array_equal(out[0, -1], actions[-1])
+
+
+@pytest.mark.parametrize(
+    ("source_fps", "expected_source", "expected_pad"),
+    [(102, 3, False), (103, 4, False), (np.nextafter(103.0, np.inf), 4, True)],
+)
+def test_subtask_warp_returns_exact_samples_and_pads_only_past_support(
+    source_fps, expected_source, expected_pad
+):
+    states, _ = recording(5)
+    actions = states[:, 1:].copy()
+    cfg = subtask_config(
+        source_fps=source_fps,
+        output_fps=100,
+        group_delays=dict.fromkeys(config().group_delays, 0),
+    )
+    # Subtraction and inversion at 1.02 or 1.03 can land slightly above integer
+    # source frames in float64. The output-time endpoint is still in support.
+    targets, pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, [0], 2, cfg, subtask_schedule=([0, 1], [1, 0.01])
+    )
+    np.testing.assert_array_equal(targets[0], actions[[0, expected_source]])
+    np.testing.assert_array_equal(pad, [[False, expected_pad]])
+
+
+@pytest.mark.parametrize(
+    ("schedule", "length", "anchor", "terminal_offset"),
+    [(([0, 1], [0.1, 0.2]), 23, 7, 3), (([0, 5, 7], [0.1, 0.1, 0.3]), 10, 3, 1)],
+)
+def test_subtask_warp_checks_terminal_support_relative_to_anchor(schedule, length, anchor, terminal_offset):
+    states, _ = recording(length)
+    actions = states[:, 1:].copy()
+    cfg = subtask_config(group_delays=dict.fromkeys(config().group_delays, 0))
+    targets, pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, [anchor], terminal_offset + 2, cfg, subtask_schedule=schedule
+    )
+    np.testing.assert_array_equal(targets[0, -2:], actions[[-1, -1]])
+    np.testing.assert_array_equal(pad[0], [False] * (terminal_offset + 1) + [True])
+
+
+def test_subtask_warp_pads_past_terminal_even_if_absolute_times_round_equal():
+    states, _ = recording(5)
+    actions = states[:, 1:].copy()
+    cfg = subtask_config(
+        source_fps=np.nextafter(2.0, np.inf),
+        output_fps=1,
+        group_delays=dict.fromkeys(config().group_delays, 0),
+    )
+    targets, pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, [3], 2, cfg, subtask_schedule=([0, 1], [1.0, 2.0])
+    )
+    np.testing.assert_array_equal(targets[0], actions[[-2, -1]])
+    np.testing.assert_array_equal(pad, [[False, True]])
+
+
+def test_subtask_warp_preserves_exact_interior_rotation_across_intervals():
+    states, _ = recording(20)
+    # An interpolation would normalize this valid encoding and change the row.
+    states[18, 4:7] *= 1.5
+    actions = states[:, 1:].copy()
+    cfg = subtask_config(group_delays=dict.fromkeys(config().group_delays, 0))
+    targets, pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, [9], 16, cfg, subtask_schedule=([0, 10], [8.6, 0.8])
+    )
+    np.testing.assert_array_equal(targets[0, -1], actions[18])
+    assert not pad.any()
+
+
+def test_subtask_warp_rejects_schedule_that_collapses_distinct_frames():
+    states, actions = recording(8)
+    with pytest.raises(ValueError, match="distinct, finite float64 output times"):
+        EpisodeActionResampler(
+            states, actions, NAMES, STATE_NAMES, subtask_config(), subtask_schedule=([0, 1], [1e16, 1.0])
+        )
+
+
+@pytest.mark.parametrize("factor", [0.8, 1.0, 2.5, 10.0])
+def test_uniform_subtask_schedule_exactly_matches_scalar(factor):
+    states, actions = recording(60)
+    args = (states, actions, NAMES, STATE_NAMES, np.arange(60), 30)
+    expected, expected_pad = build_absolute_action_targets(*args, config(factor, output_fps=20))
+    targets, pad = build_absolute_action_targets(
+        *args, subtask_config(output_fps=20), subtask_schedule=([0, 15, 29, 58], [factor] * 4)
+    )
+    np.testing.assert_array_equal(targets, expected)
+    np.testing.assert_array_equal(pad, expected_pad)
 
 
 def test_short_corrupt_and_missing_provenance_rejected():
@@ -207,6 +328,57 @@ def test_real_dataset_scalar_batch_and_offline(dataset_root):
                 assert scalar[key] == baseline[key]
         np.testing.assert_array_equal(scalar["action"], batch["action"])
         offline, state, pad = slow.get_online_action_sample(i)
+        np.testing.assert_array_equal(offline, scalar["action"])
+        np.testing.assert_array_equal(state, scalar["observation.state"])
+        np.testing.assert_array_equal(pad, scalar["action_is_pad"])
+
+
+def test_real_subtask_dataset_map_batch_offline_and_saved_config(dataset_root, tmp_path):
+    root = tmp_path / "dataset"
+    copytree(dataset_root, root)
+    write_subtask_timing(
+        root,
+        [SubtaskCatalogEntry(0, "Fast", 1.0), SubtaskCatalogEntry(1, "Slow", 2.0)],
+        [
+            SubtaskInterval(0, 0, 2, 0),
+            SubtaskInterval(0, 2, 55, 1),
+            SubtaskInterval(2, 0, 2, 1),
+            SubtaskInterval(2, 2, 55, 0),
+        ],
+        provenance={"source": "synthetic fixture"},
+    )
+    kwargs = {
+        "root": root,
+        "revision": "a" * 40,
+        "episodes": [0, 2],
+        "delta_timestamps": {"action": [i / 30 for i in range(7)]},
+        "download_videos": False,
+    }
+    original = LeRobotDataset("test/online", **kwargs)
+    dataset = LeRobotDataset(
+        "test/online",
+        **kwargs,
+        online_action_resampling=OnlineActionResamplingConfig(use_subtask_timing=True),
+    )
+    replayed = LeRobotDataset(
+        "test/online", **kwargs, online_action_resampling=dataset.online_action_resampling
+    )
+    assert len(dataset) == len(original) == 110
+    assert dataset[0]["action"][0, 0] == 2.5
+    assert dataset[55]["action"][0, 0] == 201.5
+    indices = [55, 0, 54, 55, 109]
+    for index, batched in zip(indices, dataset.__getitems__(indices), strict=True):
+        scalar = dataset[index]
+        baseline = original[index]
+        for name in baseline.keys() - {"action", "action_is_pad"}:
+            if isinstance(baseline[name], torch.Tensor):
+                torch.testing.assert_close(scalar[name], baseline[name], rtol=0, atol=0)
+            else:
+                assert scalar[name] == baseline[name]
+        np.testing.assert_array_equal(scalar["action"], batched["action"])
+        np.testing.assert_array_equal(scalar["action_is_pad"], batched["action_is_pad"])
+        np.testing.assert_array_equal(scalar["action"], replayed[index]["action"])
+        offline, state, pad = dataset.get_online_action_sample(index)
         np.testing.assert_array_equal(offline, scalar["action"])
         np.testing.assert_array_equal(state, scalar["observation.state"])
         np.testing.assert_array_equal(pad, scalar["action_is_pad"])
@@ -371,7 +543,8 @@ def test_batches_keep_episode_boundaries_order_and_duplicate_anchors(dataset_roo
         assert torch.all(batch["action"][:, 0] < episode * 100 + 58)
 
 
-def test_so3_crosses_pi_on_short_arc_in_rotated_coordinate_frame():
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_so3_crosses_pi_on_short_arc_in_rotated_coordinate_frame(piecewise):
     """A 170 to -170 degree crossing must pass through 180, not zero."""
     length = 8
     states, actions = recording(length)
@@ -384,8 +557,16 @@ def test_so3_crosses_pi_on_short_arc_in_rotated_coordinate_frame():
     raw = rotations.as_matrix()[:, :2].reshape(-1, 6).astype(np.float32)
     states[:, 4:10] = raw[:length]
     actions[:, 3:9] = raw[3:]
-    target, pad = build_absolute_action_targets(states, actions, NAMES, STATE_NAMES, [0], 5, config(6.0))
-    q = (np.arange(5) + 3) / 6
+    offsets = np.arange(5) + 3
+    args = (states, actions, NAMES, STATE_NAMES, [0], 5)
+    if piecewise:
+        target, pad = build_absolute_action_targets(
+            *args, subtask_config(), subtask_schedule=([0, 1], [6.0, 12.0])
+        )
+        q = np.where(offsets <= 6, offsets / 6, 1 + (offsets - 6) / 12)
+    else:
+        target, pad = build_absolute_action_targets(*args, config(6.0))
+        q = offsets / 6
     expected = (
         base
         * Rotation.from_rotvec(
@@ -806,7 +987,7 @@ def test_saved_dataset_config_recomputes_and_rejects_drift(dataset_root, tmp_pat
     cfg = training_config(root)
     make_dataset(cfg)
     encoded = draccus.encode(cfg.dataset)
-    assert encoded["online_action_resampling"] == {"stretch_factor": 2.5}
+    assert encoded["online_action_resampling"] == {"stretch_factor": 2.5, "use_subtask_timing": False}
     assert encoded["resolved_online_action_resampling"]["selected_episodes"] == [0, 1, 2]
     saved = tmp_path / "dataset_config.json"
     saved.write_text(json.dumps(encoded))

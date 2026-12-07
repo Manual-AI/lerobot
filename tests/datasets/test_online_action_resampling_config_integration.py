@@ -131,10 +131,24 @@ def test_json_replay_and_final_statistics_reload_bind_actual_facts(cadence_datas
     root, fps = cadence_dataset
     cfg = selected_config(root, 2.5)
     dataset = make_dataset(cfg)
+    resolved = cfg.dataset.resolved_online_action_resampling
     saved_config = tmp_path / "dataset_config.json"
     saved_config.write_text(json.dumps(draccus.encode(cfg.dataset)))
     persisted = json.loads(saved_config.read_text())
-    assert persisted["online_action_resampling"] == {"stretch_factor": 2.5}
+    assert persisted["online_action_resampling"] == {"stretch_factor": 2.5, "use_subtask_timing": False}
+    assert set(resolved.identity()) == {
+        "stretch_factor",
+        "source_revision",
+        "source_fps",
+        "output_fps",
+        "action_delta_offset",
+        "group_delays",
+        "source_contract",
+        "selected_episodes",
+        "algorithm_version",
+        "statistics_support",
+        "delay_units",
+    }
     assert persisted["resolved_online_action_resampling"]["source_fps"] == fps
     assert persisted["resolved_online_action_resampling"]["selected_episodes"] == [2]
     cfg.dataset = draccus.decode(DatasetConfig, persisted)
@@ -183,3 +197,89 @@ def test_json_replay_and_final_statistics_reload_bind_actual_facts(cadence_datas
         )
     with pytest.raises(ValueError, match="freshly resolved"):
         make_dataset(cfg)
+
+
+def test_subtask_timing_reaches_training_statistics_and_resume(cadence_dataset, tmp_path):
+    from lerobot.datasets.subtask_timing import SubtaskCatalogEntry, SubtaskInterval, write_subtask_timing
+
+    root, fps = cadence_dataset
+    catalog = [
+        SubtaskCatalogEntry(0, "approach", 1.0),
+        SubtaskCatalogEntry(1, "grasp", 2.5),
+        SubtaskCatalogEntry(2, "lift", 1.0),
+    ]
+    intervals = [
+        SubtaskInterval(2, 0, 10, 0),
+        SubtaskInterval(2, 10, 20, 1),
+        SubtaskInterval(2, 20, 55, 2),
+    ]
+    write_subtask_timing(root, catalog, intervals, provenance={"source": "synthetic"})
+    cfg = selected_config(root, 2.5)
+    cfg.dataset.online_action_resampling = OnlineActionResamplingConfig(use_subtask_timing=True)
+    # The CLI reaches dataset construction before policy feature inference.
+    cfg.trainable_config.output_features = {}
+    dataset = make_dataset(cfg)
+    resolved = cfg.dataset.resolved_online_action_resampling
+    assert resolved.stretch_factor is None
+    assert resolved.source_fps == resolved.output_fps == fps
+    assert resolved.selected_episodes == [2]
+    assert resolved.use_subtask_timing
+
+    sample = dataset[9]
+    actions, state, pad = dataset.get_online_action_sample(9)
+    np.testing.assert_array_equal(actions, sample["action"])
+    np.testing.assert_array_equal(state, sample["observation.state"])
+    np.testing.assert_array_equal(pad, sample["action_is_pad"])
+    np.testing.assert_array_equal(dataset.__getitems__([9])[0]["action"], actions)
+    # A two-frame hardware delay starting one frame before grasp reaches one
+    # output frame into grasp, where each source frame takes 2.5 output frames.
+    np.testing.assert_allclose(actions[0, -1], 2000 + 5 * 10.4, atol=2e-4)
+    np.testing.assert_allclose(actions[24, -1], 2000 + 5 * 20, atol=2e-4)
+    np.testing.assert_allclose(actions[25, -1], 2000 + 5 * 21, atol=2e-4)
+    assert not pad.any()
+
+    stats = _make_relative_action_training_stats_from_dataset_meta(cfg.trainable_config, dataset.meta)[
+        "action"
+    ]
+    # Independent piecewise oracle for the absolute finger channel and valid
+    # chunks. Both groups have equal usable output support after their delays.
+    anchor = np.arange(55)
+    warped_anchor = np.interp(anchor, [0, 10, 20, 55], [0, 10, 35, 70])
+    valid = warped_anchor + 39 <= 69
+    middle_ticks = warped_anchor[valid, None] + np.arange(40) + 2
+    middle_source = np.interp(middle_ticks, [0, 10, 35, 72], [0, 10, 20, 57])
+    np.testing.assert_array_equal(stats["count"], np.full(40, valid.sum()))
+    np.testing.assert_allclose(stats["mean"][:, -1], (2000 + 5 * middle_source).mean(axis=0), atol=3e-3)
+
+    cfg.dataset = draccus.decode(DatasetConfig, json.loads(json.dumps(draccus.encode(cfg.dataset))))
+    assert make_dataset(cfg).online_action_resampling.fingerprint() == resolved.fingerprint()
+
+    raw = raw_checkpoint(tmp_path / "raw-subtasks", baked_stats=True)
+    policy = groot_config()
+    pre, post = make_groot_pre_post_processors_from_pretrained(policy, str(raw), dataset_meta=dataset.meta)
+    saved_processor = tmp_path / "processor-subtasks"
+    pre.save_pretrained(saved_processor)
+    post.save_pretrained(saved_processor)
+    reloaded, _ = make_groot_pre_post_processors_from_pretrained(
+        policy, str(saved_processor), dataset_meta=dataset.meta
+    )
+    pack = next(step for step in reloaded.steps if isinstance(step, GrootN17PackInputsStep))
+    np.testing.assert_array_equal(
+        np.asarray(pack.raw_stats["action"]["right_middle_joint"]["mean"])[:, 0], stats["mean"][:, -1]
+    )
+
+    catalog[1] = SubtaskCatalogEntry(1, "grasp", 3.0)
+    write_subtask_timing(root, catalog, intervals, provenance={"source": "synthetic"})
+    with pytest.raises(ValueError, match="freshly resolved"):
+        make_dataset(cfg)
+    cfg.dataset.resolved_online_action_resampling = None
+    changed = make_dataset(cfg)
+    with pytest.raises(ValueError, match="statistics identity"):
+        make_groot_pre_post_processors_from_pretrained(
+            policy, str(saved_processor), dataset_meta=changed.meta
+        )
+
+
+def test_subtask_and_scalar_request_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        OnlineActionResamplingConfig(stretch_factor=1.0, use_subtask_timing=True).validate()
