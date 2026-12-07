@@ -116,6 +116,48 @@ def test_fractional_geometry_and_output_time_delay():
     assert result[0, -1, 0] == pytest.approx(7.6)
 
 
+@pytest.mark.parametrize("factor", [1.0, 2.5, 10.0])
+def test_canonical_camera_pose_keeps_geometry_delays_and_batched_targets(factor):
+    states, actions = recording()
+    names = [name.replace("right_ee", "right_wrist_cam") for name in NAMES]
+    state_names = ["unused"] + names
+    cfg = config(factor)
+    canonical_cfg = replace(
+        cfg,
+        group_delays={name.replace("right_ee", "right_wrist_cam"): d for name, d in cfg.group_delays.items()},
+    )
+    anchors = [0, 4, len(actions) - 1]
+    sampler = EpisodeActionResampler(states, actions, names, state_names, canonical_cfg)
+    actual, pad = sampler.targets(anchors, 40)
+    expected, expected_pad = build_absolute_action_targets(
+        states, actions, NAMES, STATE_NAMES, anchors, 40, cfg
+    )
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(pad, expected_pad)
+    for row, anchor in enumerate(anchors):
+        single, single_pad = sampler.targets([anchor], 40)
+        np.testing.assert_array_equal(single[0], actual[row])
+        np.testing.assert_array_equal(single_pad[0], pad[row])
+    q_pose = (np.arange(40) + 3) / factor
+    expected_rotation = (
+        Rotation.from_rotvec(np.column_stack((np.zeros_like(q_pose), np.zeros_like(q_pose), q_pose * 0.025)))
+        .as_matrix()[:, :2]
+        .reshape(-1, 6)
+    )
+    np.testing.assert_allclose(actual[0, :, 3:9], expected_rotation, atol=1e-6)
+    np.testing.assert_allclose(actual[0, :, -1], (np.arange(40) + 2) / factor * 5, atol=2e-5)
+
+
+@pytest.mark.parametrize("prefix", ["right_ee", "right_wrist_cam"])
+@pytest.mark.parametrize("component", ["pos_x", "rot_0"])
+def test_pose_components_cannot_be_resampled_as_scalar_groups(prefix, component):
+    states, actions = recording()
+    names = [name.replace("right_ee", prefix) for name in NAMES]
+    cfg = replace(config(), group_delays={f"{prefix}_{component}.pos": 3})
+    with pytest.raises(ValueError, match="pose components must share one group delay"):
+        EpisodeActionResampler(states, actions, names, ["unused"] + names, cfg)
+
+
 def test_distinct_rates_and_unequal_group_support():
     states, actions = recording(8)
     cfg = config(2.5, source_fps=30, output_fps=20)

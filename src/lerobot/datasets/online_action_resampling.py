@@ -43,7 +43,7 @@ def _resolve_groups(
     used: set[str] = set()
     groups = []
     for name, delay in config.group_delays.items():
-        if name.endswith("_ee_pose"):
+        if name.endswith(("_ee_pose", "_wrist_cam_pose")):
             prefix = name.removesuffix("_pose")
             names = [f"{prefix}_pos_{axis}.pos" for axis in "xyz"] + [
                 f"{prefix}_rot_{i}.pos" for i in range(6)
@@ -53,7 +53,10 @@ def _resolve_groups(
             rotation = True
         else:
             names = [name]
-            if name not in action_names or "_ee_rot_" in name or "_ee_pos_" in name:
+            if name not in action_names or any(
+                component in name
+                for component in ("_ee_rot_", "_ee_pos_", "_wrist_cam_rot_", "_wrist_cam_pos_")
+            ):
                 raise ValueError(f"unsupported group {name!r}; pose components must share one group delay")
             rotation = False
         if used.intersection(names):
