@@ -32,12 +32,13 @@ from tests.datasets.test_online_action_resampling import (
 pytestmark = pytest.mark.dataset
 
 
-@pytest.fixture(params=[24, 60])
+@pytest.fixture(params=[(24, "right_ee"), (60, "right_ee"), (24, "right_wrist_cam"), (60, "right_wrist_cam")])
 def cadence_dataset(tmp_path, request):
-    fps = request.param
+    fps, prefix = request.param
+    names = [name.replace("right_ee", prefix) for name in NAMES]
     root = tmp_path / "dataset"
     features = {
-        key: {"dtype": "float32", "shape": (len(NAMES),), "names": NAMES}
+        key: {"dtype": "float32", "shape": (len(names),), "names": names}
         for key in ("action", "observation.state")
     }
     dataset = LeRobotDataset.create("test/cadence", root=root, fps=fps, features=features, use_videos=False)
@@ -54,7 +55,7 @@ def cadence_dataset(tmp_path, request):
     info = json.loads(info_path.read_text())
     audit = config()
     info["online_action_resampling"] = {
-        "group_delays": audit.group_delays,
+        "group_delays": {name.replace("right_ee", prefix): d for name, d in audit.group_delays.items()},
         "source_contract": audit.source_contract,
     }
     info_path.write_text(json.dumps(info))
@@ -66,6 +67,8 @@ def selected_config(root, factor):
     cfg.dataset.episodes = [2]
     cfg.dataset.online_action_resampling = OnlineActionResamplingConfig(factor)
     cfg.trainable_config = groot_config()
+    names = json.loads((root / "meta" / "info.json").read_text())["features"]["action"]["names"]
+    cfg.trainable_config.relative_eef_groups = [names[0].removesuffix("_pos_x.pos")]
     return cfg
 
 
@@ -74,6 +77,7 @@ def test_real_cadence_scalar_batch_offline_and_statistics(cadence_dataset, facto
     root, fps = cadence_dataset
     cfg = selected_config(root, factor)
     dataset = make_dataset(cfg)
+    names = dataset.meta.features["action"]["names"]
     resolved = cfg.dataset.resolved_online_action_resampling
     assert resolved.source_fps == resolved.output_fps == fps
     assert resolved.selected_episodes == [2]
@@ -102,10 +106,13 @@ def test_real_cadence_scalar_batch_offline_and_statistics(cadence_dataset, facto
         download_videos=False,
     )
     groups = _infer_n1_7_action_groups(
-        NAMES, action_dim=len(NAMES), exclude_joints=["joint"], eef_groups=["right_ee"]
+        names,
+        action_dim=len(names),
+        exclude_joints=["joint"],
+        eef_groups=cfg.trainable_config.relative_eef_groups,
     )
     direct = _make_relative_action_training_stats(
-        native, exclude_joints=["joint"], action_names=NAMES, groups=groups
+        native, exclude_joints=["joint"], action_names=names, groups=groups
     )["action"]
     rebuilt = _make_relative_action_training_stats_from_dataset_meta(cfg.trainable_config, dataset.meta)[
         "action"
