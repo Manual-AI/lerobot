@@ -64,6 +64,65 @@ The language stack itself has three internal modules backing layer 1:
 
 `LeRobotDataset` stays recipe-agnostic. It passes `language_persistent` and `language_events` through when present, and unannotated datasets keep their existing behavior.
 
+### Subtask timing
+
+An annotation exporter can add a versioned timing manifest and two Parquet
+tables alongside timestamped `subtask` language rows. The exporter writes
+explicit numeric interval references using the annotated boundaries on the
+original frame timeline. See the GR00T guide for configuration and supported
+training settings. [Online action resampling](./groot#online-action-resampling)
+
+| File                                                          | Contents                                                                                           |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `meta/subtask_timing.json`                                    | `format_version` (currently `1`), a nonempty JSON `provenance` object and the timing `fingerprint` |
+| `meta/subtask_timing/<fingerprint>/subtasks.parquet`          | `subtask_id` (int64), `description` (string), `stretch_factor` (float64)                           |
+| `meta/subtask_timing/<fingerprint>/subtask_intervals.parquet` | `episode_index`, `start_frame`, `end_frame`, `subtask_id` (all int64)                              |
+
+Assign each subtask a stable, nonnegative ID scoped to the dataset. Each
+catalog ID has one description and one finite, positive stretch factor.
+Repeated occurrences can reference the same ID, including across episodes.
+Interval indices are zero-based in the original episode. Each interval includes
+`start_frame` and excludes `end_frame`. For every episode used in annotation
+mode, intervals must cover the complete episode contiguously, from frame
+`0` through its exclusive frame count. Use an explicit catalog entry with
+`stretch_factor=1.0` wherever identity timing is intended. Regenerate or remap
+the intervals after any dataset edit that changes episode IDs or frame indices.
+
+```python
+from lerobot.datasets.subtask_timing import (
+    SubtaskCatalogEntry,
+    SubtaskInterval,
+    write_subtask_timing,
+)
+
+# Episode 0 has 90 frames at 30 FPS, with one source second per subtask.
+write_subtask_timing(
+    dataset_root,
+    [
+        SubtaskCatalogEntry(10, "Approach", 1.0),
+        SubtaskCatalogEntry(20, "Grasp", 2.5),
+        SubtaskCatalogEntry(30, "Lift", 1.0),
+    ],
+    [
+        SubtaskInterval(0, 0, 30, 10),
+        SubtaskInterval(0, 30, 60, 20),
+        SubtaskInterval(0, 60, 90, 30),
+    ],
+    provenance={"source": "subtask annotation export", "annotation_revision": "v1"},
+)
+```
+
+The three intervals occupy 1, 2.5 and 1 seconds, respectively, on the
+resampled action timeline. Chunks follow the cumulative time map across
+boundaries. The catalog, intervals, schema version and provenance together
+determine the fingerprint. The manifest selects the Parquet tables by that
+fingerprint.
+
+Annotation mode rejects missing timing metadata, unknown IDs, gaps, overlaps
+and out-of-bounds intervals. The existing language columns, recipe bindings
+and task IDs continue to work on their own. Timing data is used to build
+action targets and stays outside policy inputs.
+
 ## Layer 2 — recipe anatomy
 
 Recipes are YAML files backed by `TrainingRecipe` and `MessageTurn` from

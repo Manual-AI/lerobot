@@ -236,7 +236,7 @@ policy server running RTC. With a non-invertible `action_decode_transform` (such
 gripper transform) the absolute tail cannot be re-encoded, so chunks are predicted without
 overlap guidance and a warning is logged once.
 
-## Online fixed-factor action targets
+## Online action resampling
 
 `dataset.online_action_resampling` opts into action-only time stretching for a single-observation,
 relative-EEF GR00T recipe with absolute fingers and `action_delta_offset=0`. The default `null`
@@ -244,13 +244,24 @@ keeps the existing dataset path. Install the `scipy-dep` extra for SO(3) interpo
 The typed `OnlineActionResamplingConfig` lives in `lerobot.configs.online_action_resampling`
 and is also exported by `lerobot.datasets.online_action_resampling`.
 
-The requested block contains only `stretch_factor` (positive, identity default `1.0`):
+Use `stretch_factor` for a uniform stretch across each episode. The factor is positive and
+defaults to `1.0` when the block contains neither timing option.
 
 ```yaml
 dataset:
   revision: <immutable-dataset-commit>
   online_action_resampling:
     stretch_factor: 2.5
+```
+
+Use `use_subtask_timing: true` for variable timing from a dataset's
+[subtask catalog](./language_and_recipes#subtask-timing). Omit `stretch_factor` in this mode.
+
+```yaml
+dataset:
+  revision: <immutable-dataset-commit>
+  online_action_resampling:
+    use_subtask_timing: true
 ```
 
 Source FPS comes from dataset metadata; output FPS keeps that same cadence. The dataset
@@ -285,7 +296,8 @@ stretches or missing pre-delay provenance are not valid inputs.
 Dataset factories save it separately as `dataset.resolved_online_action_resampling` and
 recompute it from the request and dataset on every load. A saved contract is replay data;
 it does not supply configuration overrides. Changed provenance, rates, selection or
-requested mode causes a mismatch error.
+requested mode causes a mismatch error. Subtask timing also binds the resolved catalog,
+intervals and annotation provenance to the saved identity.
 
 Each loaded episode must satisfy exact state/action overlap at every group's recorded delay.
 The numeric reservoir combines the unshifted state channels and the retained action tail;
@@ -295,9 +307,13 @@ exact action feature names. Every action channel must be covered. The target bui
 state channels by name; the GR00T training factory additionally requires the state/action
 prefix alignment and canonical XYZ/row-rot6d pose order used by its relative-action processor.
 
-For anchor `i`, output step `k`, delay `d` source frames and stretch `s`, the source query is
-`i + (k * source_fps / output_fps + d) / s`. Thus delay remains fixed in output robot time.
-Translation and fingers interpolate linearly, row-convention rot6d interpolates on SO(3), and
+For anchor `i`, output step `k`, delay `d` source frames and uniform stretch `s`, the source
+query is `i + (k * source_fps / output_fps + d) / s`. With subtask timing, build a continuous
+map `W` by accumulating each interval's duration multiplied by its factor. The corresponding
+query, in source-frame coordinates, is `inverse_W(W(i) + k * source_fps / output_fps + d)`.
+A chunk changes speed when it crosses a subtask boundary. Hardware delay stays fixed on
+the output timeline. The last factor applies to the retained source samples in each action
+group's delay tail. Translation and fingers interpolate linearly, row-convention rot6d interpolates on SO(3), and
 integer queries preserve stored values exactly. Unsupported brackets clamp to the recorded
 endpoint and mark the whole action step as padding. Statistics exclude an entire chunk if
 any step is padded, matching the existing identity behavior.

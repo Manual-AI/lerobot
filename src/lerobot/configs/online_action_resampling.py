@@ -9,16 +9,22 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 ALGORITHM_VERSION = "state-tail-so3-output-delay-v1"
+SUBTASK_ALGORITHM_VERSION = "state-tail-so3-subtask-output-delay-v1"
 
 
 @dataclass
 class OnlineActionResamplingConfig:
     """User request; timing, provenance and population come from the dataset."""
 
-    stretch_factor: float = 1.0
+    stretch_factor: float | None = None
+    use_subtask_timing: bool = False
 
     def validate(self) -> "OnlineActionResamplingConfig":
-        if (
+        if type(self.use_subtask_timing) is not bool:
+            raise ValueError("online action resampling use_subtask_timing must be a boolean")
+        if self.use_subtask_timing and self.stretch_factor is not None:
+            raise ValueError("use_subtask_timing and stretch_factor are mutually exclusive")
+        if self.stretch_factor is not None and (
             isinstance(self.stretch_factor, bool)
             or not math.isfinite(self.stretch_factor)
             or self.stretch_factor <= 0
@@ -42,7 +48,7 @@ class OnlineActionResamplingMetadata:
 
 @dataclass
 class ResolvedOnlineActionResamplingConfig:
-    stretch_factor: float = 1.0
+    stretch_factor: float | None = 1.0
     source_revision: str = ""
     source_fps: float = 30.0
     output_fps: float = 30.0
@@ -52,13 +58,24 @@ class ResolvedOnlineActionResamplingConfig:
     selected_episodes: list[int] | None = None
     algorithm_version: str = ALGORITHM_VERSION
     statistics_support: str = "exclude_whole_padded_chunk"
+    use_subtask_timing: bool = False
+    subtask_timing_sha256: str | None = None
 
     def validate(self) -> "ResolvedOnlineActionResamplingConfig":
-        if self.algorithm_version != ALGORITHM_VERSION:
+        OnlineActionResamplingConfig(self.stretch_factor, self.use_subtask_timing).validate()
+        if self.use_subtask_timing:
+            if not isinstance(self.subtask_timing_sha256, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", self.subtask_timing_sha256
+            ):
+                raise ValueError("saved subtask timing requires a catalog and interval fingerprint")
+        elif self.stretch_factor is None or self.subtask_timing_sha256 is not None:
+            raise ValueError("saved scalar timing requires a stretch_factor and no subtask fingerprint")
+        expected_algorithm = SUBTASK_ALGORITHM_VERSION if self.use_subtask_timing else ALGORITHM_VERSION
+        if self.algorithm_version != expected_algorithm:
             raise ValueError("unsupported saved online action resampling algorithm_version")
         if self.statistics_support != "exclude_whole_padded_chunk":
             raise ValueError("unsupported saved online action resampling statistics_support")
-        for name in ("stretch_factor", "source_fps", "output_fps"):
+        for name in ("source_fps", "output_fps"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"online action resampling {name} must be finite and positive")
@@ -140,8 +157,13 @@ class ResolvedOnlineActionResamplingConfig:
     def identity(self) -> dict[str, Any]:
         self.validate()
         value = asdict(self)
-        for name in ("stretch_factor", "source_fps", "output_fps"):
+        for name in ("source_fps", "output_fps"):
             value[name] = float(value[name])
+        if not self.use_subtask_timing:
+            # Preserve the identity of existing scalar statistics and checkpoints.
+            value["stretch_factor"] = float(value["stretch_factor"])
+            del value["use_subtask_timing"]
+            del value["subtask_timing_sha256"]
         value["delay_units"] = "source_frames_applied_in_output_time"
         if value["selected_episodes"] is not None:
             value["selected_episodes"] = sorted(value["selected_episodes"])
@@ -175,14 +197,27 @@ def resolve_online_action_resampling(
         raise ValueError(
             "online action resampling requires audited dataset provenance and explicit group delays"
         )
+    population = (
+        sorted(selected_episodes)
+        if selected_episodes is not None
+        else list(range(dataset_meta.total_episodes))
+    )
+    stretch_factor: float | None = requested.stretch_factor if requested.stretch_factor is not None else 1.0
+    subtask_timing_sha256 = None
+    if requested.use_subtask_timing:
+        from lerobot.datasets.subtask_timing import load_subtask_timing
+
+        subtask_timing_sha256 = load_subtask_timing(dataset_meta.root, population).fingerprint()
+        stretch_factor = None
     return ResolvedOnlineActionResamplingConfig(
-        stretch_factor=requested.stretch_factor,
+        stretch_factor=stretch_factor,
         source_revision=source_revision,
         source_fps=dataset_meta.fps,
         output_fps=dataset_meta.fps,
         group_delays=deepcopy(metadata.group_delays),
         source_contract=deepcopy(metadata.source_contract),
-        selected_episodes=sorted(selected_episodes)
-        if selected_episodes is not None
-        else list(range(dataset_meta.total_episodes)),
+        selected_episodes=population,
+        algorithm_version=SUBTASK_ALGORITHM_VERSION if requested.use_subtask_timing else ALGORITHM_VERSION,
+        use_subtask_timing=requested.use_subtask_timing,
+        subtask_timing_sha256=subtask_timing_sha256,
     ).validate()

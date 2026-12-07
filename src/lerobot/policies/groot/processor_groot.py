@@ -648,7 +648,9 @@ def _online_action_statistics_identity(
     if not names or state_names[: len(names)] != names:
         raise ValueError("online action resampling requires aligned named state/action channels")
     output_features = getattr(config, "output_features", None)
-    if output_features is not None and tuple(output_features[ACTION].shape) != (len(names),):
+    if output_features and (
+        ACTION not in output_features or tuple(output_features[ACTION].shape) != (len(names),)
+    ):
         raise ValueError("online action resampling requires the full named action feature dimension")
     groups = _infer_n1_7_action_groups(
         names,
