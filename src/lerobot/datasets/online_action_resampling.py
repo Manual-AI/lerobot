@@ -147,7 +147,7 @@ class _SubtaskTimeWarp:
     def source_queries(
         self, anchors: np.ndarray, offsets: np.ndarray, last_source: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        anchor_interval = np.searchsorted(self.source_starts, anchors, side="right") - 1
+        anchor_interval = np.asarray(np.searchsorted(self.source_starts, anchors, side="right")) - 1
         # Compare the requested offset with the span from the anchor. Adding
         # absolute output times can round an exact terminal query past support.
         remaining = self._elapsed(anchors, anchor_interval, last_source, len(self.source_starts) - 1)
@@ -161,7 +161,7 @@ class _SubtaskTimeWarp:
         # Preserve recorded samples, including their rotation encoding, when a
         # query exactly equals their mapped span from the anchor.
         nearest = np.clip(np.rint(query), anchors, last_source)
-        nearest_interval = np.searchsorted(self.source_starts, nearest, side="right") - 1
+        nearest_interval = np.asarray(np.searchsorted(self.source_starts, nearest, side="right")) - 1
         exact = self._elapsed(anchors, anchor_interval, nearest, nearest_interval) == valid_offsets
         query = np.where(exact, nearest, query)
         return np.where(offsets >= remaining, last_source, query), is_pad
@@ -256,7 +256,7 @@ class EpisodeActionResampler:
         is_pad: NDArray[np.bool_] = np.zeros(shape, dtype=bool)
         cfg = self.config
         warp = self._time_warp
-        steps = np.arange(chunk_size, dtype=np.float64 if warp is not None else None)
+        steps: np.ndarray = np.arange(chunk_size, dtype=np.float64 if warp is not None else None)
         offsets = steps[None, :] * cfg.source_fps / cfg.output_fps
         for delay, ai, reservoir, rotations, rotvecs in self.groups:
             # Delay d/fs seconds remains fixed in robot/output time as s changes.

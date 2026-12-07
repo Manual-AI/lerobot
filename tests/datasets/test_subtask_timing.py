@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pa = pytest.importorskip("pyarrow", reason="pyarrow is required (install lerobot[dataset])")
 pq = pytest.importorskip("pyarrow.parquet", reason="pyarrow is required (install lerobot[dataset])")
 

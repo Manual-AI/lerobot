@@ -72,11 +72,11 @@ explicit numeric interval references using the annotated boundaries on the
 original frame timeline. See the GR00T guide for configuration and supported
 training settings. [Online action resampling](./groot#online-action-resampling)
 
-| File | Contents |
-| --- | --- |
-| `meta/subtask_timing.json` | `format_version` (currently `1`), a nonempty JSON `provenance` object and the timing `fingerprint` |
-| `meta/subtask_timing/<fingerprint>/subtasks.parquet` | `subtask_id` (int64), `description` (string), `stretch_factor` (float64) |
-| `meta/subtask_timing/<fingerprint>/subtask_intervals.parquet` | `episode_index`, `start_frame`, `end_frame`, `subtask_id` (all int64) |
+| File                                                          | Contents                                                                                           |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `meta/subtask_timing.json`                                    | `format_version` (currently `1`), a nonempty JSON `provenance` object and the timing `fingerprint` |
+| `meta/subtask_timing/<fingerprint>/subtasks.parquet`          | `subtask_id` (int64), `description` (string), `stretch_factor` (float64)                           |
+| `meta/subtask_timing/<fingerprint>/subtask_intervals.parquet` | `episode_index`, `start_frame`, `end_frame`, `subtask_id` (all int64)                              |
 
 Assign each subtask a stable, nonnegative ID scoped to the dataset. Each
 catalog ID has one description and one finite, positive stretch factor.
