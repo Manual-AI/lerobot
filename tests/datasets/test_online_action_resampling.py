@@ -161,10 +161,31 @@ def test_pose_components_cannot_be_resampled_as_scalar_groups(prefix, component)
 def test_distinct_rates_and_unequal_group_support():
     states, actions = recording(8)
     cfg = config(2.5, source_fps=30, output_fps=20)
-    out, pad = build_absolute_action_targets(states, actions, NAMES, STATE_NAMES, [7], 8, cfg)
-    queries = 7 + (np.arange(8) * 1.5 + 2) / 2.5
-    np.testing.assert_array_equal(pad[0], queries > 9)
-    np.testing.assert_allclose(out[0, :, -1], np.minimum(queries, 9) * 5, atol=1e-5)
+    anchors = np.array([0, 7])
+    sampler = EpisodeActionResampler(states, actions, NAMES, STATE_NAMES, cfg)
+    out, pad, timing = sampler.targets_with_timing(anchors, 8)
+    expected, expected_pad = sampler.targets(anchors, 8)
+    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(pad, expected_pad)
+    assert set(timing) == set(cfg.group_delays)
+    pose = timing["right_ee_pose"]
+    thumb = timing["right_thumb_joint.pos"]
+    middle = timing["right_middle_joint.pos"]
+    assert pose.action_indices == tuple(range(9))
+    assert thumb.action_indices == (9,)
+    assert middle.action_indices == (10,)
+    assert pose.delay_seconds == thumb.delay_seconds == 3 / 30
+    assert middle.delay_seconds == 2 / 30
+    pose_queries = anchors[:, None] + (np.arange(8) * 1.5 + 3) / 2.5
+    middle_queries = anchors[:, None] + (np.arange(8) * 1.5 + 2) / 2.5
+    np.testing.assert_array_equal(pose.source_frames, np.minimum(pose_queries, 10))
+    np.testing.assert_array_equal(thumb.source_frames, pose.source_frames)
+    np.testing.assert_array_equal(middle.source_frames, np.minimum(middle_queries, 9))
+    np.testing.assert_array_equal(pose.is_pad, pose_queries > 10)
+    np.testing.assert_array_equal(thumb.is_pad, pose.is_pad)
+    np.testing.assert_array_equal(middle.is_pad, middle_queries > 9)
+    np.testing.assert_array_equal(pad, pose.is_pad | middle.is_pad)
+    np.testing.assert_allclose(out[..., -1], middle.source_frames * 5, atol=1e-5)
 
 
 def test_subtask_warp_crosses_repeated_subtasks_and_group_specific_delay_tails():
@@ -172,9 +193,13 @@ def test_subtask_warp_crosses_repeated_subtasks_and_group_specific_delay_tails()
     # The two intervals with factor 0.5 represent repeated occurrences. Their
     # starts map to 10 and 10.5 in output time, followed by 11.5 at source frame 8.
     schedule = ([0, 5, 6, 8], [2.0, 0.5, 0.5, 2.0])
-    out, pad = build_absolute_action_targets(
-        states, actions, NAMES, STATE_NAMES, [4], 13, subtask_config(output_fps=40), subtask_schedule=schedule
+    sampler = EpisodeActionResampler(
+        states, actions, NAMES, STATE_NAMES, subtask_config(output_fps=40), subtask_schedule=schedule
     )
+    out, pad, timing = sampler.targets_with_timing([4], 13)
+    expected, expected_pad = sampler.targets([4], 13)
+    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(pad, expected_pad)
     # Frame 4 maps to output time 8. Pose and middle-finger queries start at
     # output times 11 and 10 respectively, then advance by 0.75 per target.
     pose = [7, 8.125, 8.5, 8.875, 9.25, 9.625, 10, 10.375, 10.75, 11.125, 11.5, 11.875, 12]
@@ -184,6 +209,10 @@ def test_subtask_warp_crosses_repeated_subtasks_and_group_specific_delay_tails()
     np.testing.assert_array_equal(out[0, :, -1], np.asarray(middle) * 5)
     np.testing.assert_array_equal(pad[0], [False] * 11 + [True, True])
     np.testing.assert_array_equal(out[0, -1], actions[-1])
+    np.testing.assert_array_equal(timing["right_ee_pose"].source_frames, [pose])
+    np.testing.assert_array_equal(timing["right_ee_pose"].is_pad, [[False] * 12 + [True]])
+    np.testing.assert_array_equal(timing["right_middle_joint.pos"].source_frames, [middle])
+    np.testing.assert_array_equal(timing["right_middle_joint.pos"].is_pad, pad)
 
 
 @pytest.mark.parametrize(

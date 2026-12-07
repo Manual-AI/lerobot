@@ -8,6 +8,7 @@ the video-free offline/statistics API.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -22,6 +23,7 @@ from lerobot.utils.import_utils import _scipy_available, require_package
 __all__ = [
     "OnlineActionResamplingConfig",
     "ResolvedOnlineActionResamplingConfig",
+    "ActionTargetTiming",
     "EpisodeActionResampler",
     "DatasetActionResampler",
     "build_absolute_action_targets",
@@ -31,6 +33,21 @@ if TYPE_CHECKING or _scipy_available:
     from scipy.spatial.transform import Rotation
 
 _SubtaskSchedule = tuple[Sequence[int], Sequence[float]]
+
+
+@dataclass(frozen=True)
+class ActionTargetTiming:
+    """One group's action columns, output-time delay, and sampled source positions.
+
+    `source_frames` contains the possibly fractional, clipped frame positions in
+    the episode reservoir. `is_pad` marks queries beyond that group's support.
+    Both arrays have shape (B, T).
+    """
+
+    action_indices: tuple[int, ...]
+    delay_seconds: float
+    source_frames: np.ndarray
+    is_pad: np.ndarray
 
 
 def _resolve_groups(
@@ -223,6 +240,7 @@ class EpisodeActionResampler:
         state_channels = [state_names.index(name) for name in action_names]
         if not np.isfinite(self.states[:, state_channels]).all() or not np.isfinite(self.actions).all():
             raise ValueError("state/action reservoir contains non-finite values")
+        self._group_names = tuple(name for name, *_ in groups)
         self.groups = []
         for name, delay, ai, si, rotation in groups:
             if delay >= len(self.actions):
@@ -244,6 +262,22 @@ class EpisodeActionResampler:
     def targets(
         self, anchor_indices: list[int] | np.ndarray, chunk_size: int
     ) -> tuple[np.ndarray, np.ndarray]:
+        return self._sample_targets(anchor_indices, chunk_size)
+
+    def targets_with_timing(
+        self, anchor_indices: list[int] | np.ndarray, chunk_size: int
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, ActionTargetTiming]]:
+        """Return targets and their aggregate padding, with timing keyed by action group name."""
+        timing: dict[str, ActionTargetTiming] = {}
+        targets, is_pad = self._sample_targets(anchor_indices, chunk_size, timing)
+        return targets, is_pad, timing
+
+    def _sample_targets(
+        self,
+        anchor_indices: list[int] | np.ndarray,
+        chunk_size: int,
+        timing: dict[str, ActionTargetTiming] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         anchors = np.asarray(anchor_indices)
         if (
             anchors.ndim != 1
@@ -261,17 +295,24 @@ class EpisodeActionResampler:
         warp = self._time_warp
         steps: np.ndarray = np.arange(chunk_size, dtype=np.float64 if warp is not None else None)
         offsets = steps[None, :] * cfg.source_fps / cfg.output_fps
-        for delay, ai, reservoir, rotations, rotvecs in self.groups:
+        for group_idx, (delay, ai, reservoir, rotations, rotvecs) in enumerate(self.groups):
             # Delay d/fs seconds remains fixed in robot/output time as s changes.
             last_source = len(reservoir) - 1
             if warp is None:
                 assert self._stretch_factor is not None
                 query = anchors[:, None] + (offsets + delay) / self._stretch_factor
-                is_pad |= (query < 0) | (query > last_source)
+                group_pad = (query < 0) | (query > last_source)
             else:
                 query, group_pad = warp.source_queries(anchors[:, None], offsets + delay, last_source)
-                is_pad |= group_pad
+            is_pad |= group_pad
             query = np.clip(query, 0, last_source)
+            if timing is not None:
+                timing[self._group_names[group_idx]] = ActionTargetTiming(
+                    action_indices=tuple(ai),
+                    delay_seconds=delay / cfg.source_fps,
+                    source_frames=query,
+                    is_pad=group_pad,
+                )
             lower = np.floor(query).astype(np.int64)
             upper = np.ceil(query).astype(np.int64)
             fraction = query - lower
