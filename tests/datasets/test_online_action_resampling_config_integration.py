@@ -262,7 +262,7 @@ def test_subtask_timing_reaches_training_statistics_and_resume(cadence_dataset, 
     assert make_dataset(cfg).online_action_resampling.fingerprint() == resolved.fingerprint()
 
     raw = raw_checkpoint(tmp_path / "raw-subtasks", baked_stats=True)
-    policy = groot_config()
+    policy = selected_config(root, 2.5).trainable_config
     pre, post = make_groot_pre_post_processors_from_pretrained(policy, str(raw), dataset_meta=dataset.meta)
     saved_processor = tmp_path / "processor-subtasks"
     pre.save_pretrained(saved_processor)
