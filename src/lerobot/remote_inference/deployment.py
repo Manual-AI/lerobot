@@ -17,19 +17,21 @@
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import torch
 from huggingface_hub import snapshot_download
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.inference import ExecutionMode, ObservationSnapshot, PolicyRunner
+from lerobot.inference import ExecutionMode, FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.policies import PreTrainedPolicy, get_policy_class, make_pre_post_processors
 from lerobot.policies.factory import has_peft_adapter_config
-from lerobot.processor import RenderRuntimeMessagesStep
+from lerobot.processor import PolicyProcessorPipeline, RenderRuntimeMessagesStep
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .configs import ServerConfig
@@ -89,6 +91,68 @@ def _inference_identity(cfg: ServerConfig, policy_cfg: PreTrainedConfig) -> dict
             "max_output_chars": cfg.language.max_output_chars,
         },
     }
+
+
+def _saved_mean(preprocessor: PolicyProcessorPipeline, name: str) -> np.ndarray | None:
+    """Return the first ``<name>.mean`` statistic a preprocessor step saves, if any.
+
+    Steps that normalise with dataset statistics (the generic normalizer, and policy-specific
+    steps such as GR00T's input packing) save them through ``state_dict()`` as flat
+    ``<feature>.<stat>`` tensors, so this needs no knowledge of the step type.
+    """
+    key = f"{name}.mean"
+    for step in preprocessor.steps:
+        value = step.state_dict().get(key)
+        if value is not None:
+            return torch.as_tensor(value).detach().to("cpu", torch.float64).numpy()
+    return None
+
+
+def _warmup_value(feature: FeatureSpec, preprocessor: PolicyProcessorPipeline) -> np.ndarray:
+    """A valid constant input for one serving feature.
+
+    Floating-point tensors use the checkpoint's saved per-dimension mean: zeros are not a valid
+    value of every encoding (a quaternion or rot6d rotation of all zeros has no direction, so a
+    decode that orthonormalises it divides by zero), while the training mean is in
+    distribution. Images and integer or boolean tensors stay zero.
+    """
+    zeros: np.ndarray = np.zeros(feature.shape, dtype=feature.dtype)
+    if feature.kind != "tensor" or not np.issubdtype(zeros.dtype, np.floating):
+        return zeros
+    mean = _saved_mean(preprocessor, feature.name)
+    if mean is None:
+        reason = f"the preprocessor saves no '{feature.name}.mean' statistic"
+    elif mean.size != zeros.size:
+        reason = f"its saved mean has {mean.size} values, not {zeros.size}"
+    elif not np.isfinite(mean).all():
+        reason = "its saved mean is not finite"
+    else:
+        return mean.reshape(feature.shape).astype(feature.dtype)
+    logger.warning(
+        "Warming up %r on zeros: %s. Warmup fails if zeros are not a valid %r, e.g. when it "
+        "holds quaternion or rot6d rotations.",
+        feature.name,
+        reason,
+        feature.name,
+    )
+    return zeros
+
+
+def warmup_observation(
+    features: Sequence[FeatureSpec], preprocessor: PolicyProcessorPipeline
+) -> ObservationSnapshot:
+    """Build the observation ``load_deployment`` warms the policy up on.
+
+    Its actions are discarded; warmup pays one-time device costs and checks that the pipeline
+    returns finite actions before a robot connects, so each value only needs to be valid for
+    the checkpoint. See ``_warmup_value`` for how each feature is filled.
+    """
+    return ObservationSnapshot(
+        {feature.name: _warmup_value(feature, preprocessor) for feature in features},
+        0.0,
+        "warmup",
+        observation_id="warmup",
+    )
 
 
 def _subtask_prompt_unavailable_reason(runner: PolicyRunner) -> str | None:
@@ -175,12 +239,7 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     if execution_steps is not None and runner.capabilities.execution_steps != execution_steps:
         raise ValueError("Loaded policy does not honor the requested execution.n_action_steps slice")
     identity = artifact_identity(artifacts, _inference_identity(cfg, policy_cfg))
-    warmup = ObservationSnapshot(
-        {feature.name: np.zeros(feature.shape, dtype=feature.dtype) for feature in cfg.features},
-        0.0,
-        "warmup",
-        observation_id="warmup",
-    )
+    warmup = warmup_observation(cfg.features, preprocessor)
     try:
         for mode in runner.capabilities.modes:
             previous = None
