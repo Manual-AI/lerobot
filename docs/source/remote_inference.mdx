@@ -320,6 +320,8 @@ Use checkpoint-facing names. To map a robot camera named `scene` to the checkpoi
 
 Supported policies use saved processors and direct chunk prediction from a current observation. History-dependent policies, latent-controller outputs and preparation available only through `select_action()` need additional integration. Successful synchronous inference or warmup alone does not prove remote task quality or language/RTC support.
 
+Warmup feeds the policy one constant observation and discards its actions. Each floating-point tensor feature takes the per-dimension mean the saved preprocessor stores for it (`<feature>.mean`), because zeros are not valid for every encoding: an all-zero quaternion or rot6d rotation decodes to NaN. Images and integer tensors are zero. A floating-point feature with no usable saved mean is warmed up on zeros, and the server logs a warning naming it.
+
 For a supported chunk-only checkpoint, server `--execution.n_action_steps=30` shortens its execution slice without editing the checkpoint. It cannot exceed the prediction horizon and is rejected for RTC deployments. Optional client `--inference.expected_artifact=...` pins the model/processor contents and effective inference settings; a deployment name alone is not a checkpoint identity.
 
 </details>
